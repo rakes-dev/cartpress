@@ -1,0 +1,6 @@
+{
+  "name": "CartPress",
+  "description": "Fetch images from Shopify storefronts and Shopify CDN, then convert and compress them to 150-200 KB web-optimal targets with high visual fidelity across all devices.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
