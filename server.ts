@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
-import type { DiscoverScope, OptimizationPolicy, OptimizedResult, ShopifyBinding, ShopifyPushOptions } from './src/types.ts';
+import type { DiscoverScope, OptimizationPolicy, ShopifyBinding, ShopifyPushOptions } from './src/types.ts';
 import { fetchShopifySourceImage, getCachedImageEntry, optimizeImageBuffer } from './server/optimizer.ts';
 import { safeFetch } from './server/ssrf.ts';
 import {
@@ -12,6 +12,7 @@ import {
   createShopifyOAuthUrl,
   fetchStoreImagesViaGraphql,
   getShopifyAdminStatus,
+  getRedirectUri,
   listAdminCollections,
   listAdminProducts,
   pushOptimizedAssetToShopify,
@@ -43,10 +44,10 @@ function sanitizePolicy(raw: Partial<OptimizationPolicy> | undefined): Optimizat
     : Math.max(targetMinKB + 50, DEFAULT_POLICY.targetMaxKB);
   const format = raw?.format && allowedFormats.has(raw.format) ? raw.format : DEFAULT_POLICY.format;
   const maxDimension = Number.isFinite(raw?.maxDimension)
-    ? Math.max(0, Math.min(4096, Number(raw?.maxDimension)))
+    ? Math.max(0, Math.min(4096, Math.round(Number(raw?.maxDimension))))
     : DEFAULT_POLICY.maxDimension;
   const minQuality = Number.isFinite(raw?.minQuality)
-    ? Math.max(45, Math.min(92, Number(raw?.minQuality)))
+    ? Math.max(45, Math.min(92, Math.round(Number(raw?.minQuality))))
     : DEFAULT_POLICY.minQuality;
 
   return {
@@ -64,6 +65,10 @@ function sanitizePolicy(raw: Partial<OptimizationPolicy> | undefined): Optimizat
   };
 }
 
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function sanitizeFilename(name: string): string {
   const base = path.basename(name || 'asset').replace(/[^a-zA-Z0-9._-]/g, '_');
   return base || 'asset';
@@ -74,7 +79,10 @@ async function startServer() {
   const port = Number(process.env.PORT) || 3000;
 
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '30mb' }));
+  app.use((req, res, next) => {
+    const limit = req.method === 'POST' && req.path.replace(/\/+$/, '').toLowerCase() === '/api/optimize-upload' ? '34mb' : '1mb';
+    express.json({ limit })(req, res, next);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -223,7 +231,6 @@ async function startServer() {
           cacheId: string;
           title?: string;
           sourceUrl?: string;
-          result?: OptimizedResult;
         }>;
       };
 
@@ -237,6 +244,11 @@ async function startServer() {
       const responsiveFolder = zip.folder('responsive-variants');
       const manifest: Array<Record<string, unknown>> = [];
       const snippetBlocks: string[] = [];
+      const missing = items.filter((item) => !item || !getCachedImageEntry(item.cacheId));
+      if (missing.length) {
+        res.status(409).json({ error: 'Some selected images have expired. Re-optimize them or export a smaller selection.' });
+        return;
+      }
       const usedFilenames = new Set<string>();
 
       let exportedCount = 0;
@@ -267,27 +279,26 @@ async function startServer() {
             srcsetParts.push(`responsive-variants/${varName} ${w}w`);
           }
         }
-        if (item.result?.optimizedWidth) {
-          srcsetParts.push(`optimized-images/${uniqueName} ${item.result.optimizedWidth}w`);
+        if (entry.width) {
+          srcsetParts.push(`optimized-images/${uniqueName} ${entry.width}w`);
         }
 
         manifest.push({
           filename: uniqueName,
           title: item.title || uniqueName,
           sourceUrl: item.sourceUrl || '',
-          originalBytes: item.result?.originalBytes ?? entry.originalBuffer.byteLength,
+          originalBytes: entry.originalBuffer.byteLength,
           optimizedBytes: entry.optimizedBuffer.byteLength,
-          savingsPercent: item.result?.savingsPercent ?? 0,
-          dimensions: item.result ? `${item.result.optimizedWidth}x${item.result.optimizedHeight}` : undefined,
-          psnrDb: item.result?.psnrDb,
+          savingsPercent: entry.savingsPercent,
+          dimensions: `${entry.width}x${entry.height}`,
+          psnrDb: entry.psnrDb,
           format: entry.extension,
         });
 
         snippetBlocks.push(
-          `<!-- ${item.title || uniqueName} -->\n` +
-            `<picture>\n` +
+          `<picture>\n` +
             `  <source type="${entry.mimeType}" srcset="${srcsetParts.join(', ')}" sizes="(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 800px" />\n` +
-            `  <img src="optimized-images/${uniqueName}" alt="${(item.title || uniqueName).replace(/"/g, '&quot;')}" width="${item.result?.optimizedWidth || ''}" height="${item.result?.optimizedHeight || ''}" loading="lazy" decoding="async" />\n` +
+            `  <img src="optimized-images/${uniqueName}" alt="${escapeHtml(typeof item.title === 'string' ? item.title : uniqueName)}" width="${entry.width || ''}" height="${entry.height || ''}" loading="lazy" decoding="async" />\n` +
             `</picture>`
         );
 
@@ -338,6 +349,14 @@ async function startServer() {
 
   // Shopify OAuth callback (handles trailing slash variations)
   app.get(['/api/shopify/oauth/callback', '/api/shopify/oauth/callback/'], async (req, res) => {
+    let targetOrigin: string;
+    try {
+      targetOrigin = JSON.stringify(new URL(getRedirectUri()).origin);
+    } catch {
+      res.status(500).send('Configure APP_URL before connecting Shopify.');
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const session = await completeShopifyOAuthCallback(req.query as Record<string, unknown>);
       const payload = JSON.stringify({
@@ -354,7 +373,7 @@ async function startServer() {
     <p>Shopify store connected. Returning to CartPress...</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage(${payload}, '*');
+        window.opener.postMessage(${payload}, ${targetOrigin});
         window.close();
       } else {
         window.location.href = '/';
@@ -374,7 +393,7 @@ async function startServer() {
     <p>Could not connect Shopify Admin.</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage(${errMsg}, '*');
+        window.opener.postMessage(${errMsg}, ${targetOrigin});
         window.close();
       }
     </script>

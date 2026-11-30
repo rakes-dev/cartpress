@@ -1,3 +1,5 @@
+import http from 'node:http';
+import https from 'node:https';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 
@@ -26,6 +28,8 @@ function isPrivateOrReservedIPv4(ip: string): boolean {
   if (a === 192 && b === 0 && parts[2] === 2) return true; // TEST-NET-1
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && parts[2] === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && parts[2] === 113) return true; // TEST-NET-3
   if (a >= 224) return true; // multicast & reserved
   return false;
 }
@@ -35,16 +39,15 @@ function isPrivateOrReservedIPv6(ip: string): boolean {
   if (normalized === '::' || normalized === '::1') return true;
   if (normalized.startsWith('::ffff:')) {
     const mapped = normalized.slice(7);
-    if (net.isIPv4(mapped)) {
-      return isPrivateOrReservedIPv4(mapped);
-    }
+    return !net.isIPv4(mapped) || isPrivateOrReservedIPv4(mapped);
   }
   if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // fc00::/7 unique local
   if (normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) {
     return true; // fe80::/10 link-local
   }
   if (normalized.startsWith('ff')) return true; // multicast
-  return false;
+  // Permit only global unicast space, excluding transition and documentation ranges.
+  return !/^[23][0-9a-f]{3}:/.test(normalized) || /^(2001:0:|2001:db8:|2002:)/.test(normalized);
 }
 
 export function isBlockedIp(ip: string): boolean {
@@ -54,7 +57,7 @@ export function isBlockedIp(ip: string): boolean {
   return true;
 }
 
-export async function validateSafePublicUrl(rawUrl: string): Promise<URL> {
+async function resolvePublicTarget(rawUrl: string): Promise<{ url: URL; address: string }> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -83,7 +86,7 @@ export async function validateSafePublicUrl(rawUrl: string): Promise<URL> {
     if (isBlockedIp(hostname)) {
       throw new Error('Private or reserved IP addresses are not permitted');
     }
-    return parsed;
+    return { url: parsed, address: hostname };
   }
 
   const resolved = await dns.lookup(hostname, { all: true });
@@ -97,7 +100,11 @@ export async function validateSafePublicUrl(rawUrl: string): Promise<URL> {
     }
   }
 
-  return parsed;
+  return { url: parsed, address: resolved[0].address };
+}
+
+export async function validateSafePublicUrl(rawUrl: string): Promise<URL> {
+  return (await resolvePublicTarget(rawUrl)).url;
 }
 
 export interface SafeFetchOptions {
@@ -107,135 +114,78 @@ export interface SafeFetchOptions {
   maxRedirects?: number;
 }
 
-export async function safeFetch(rawUrl: string, options: SafeFetchOptions = {}): Promise<{
-  buffer: Buffer;
-  contentType: string;
-  finalUrl: string;
-  status: number;
-}> {
+async function requestPublicUrl(rawUrl: string, method: 'GET' | 'HEAD', options: SafeFetchOptions) {
   const maxBytes = options.maxBytes ?? 25 * 1024 * 1024;
-  const timeoutMs = options.timeoutMs ?? 15000;
+  const signal = AbortSignal.timeout(options.timeoutMs ?? 15000);
   const maxRedirects = options.maxRedirects ?? 4;
-
   let currentUrl = rawUrl;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const validated = await validateSafePublicUrl(currentUrl);
-    const response = await fetch(validated.toString(), {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        'User-Agent': 'CartPress-ImageOptimizer/1.0 (+https://shopify.dev)',
-        Accept: options.accept ?? '*/*',
-      },
+    const { url, address } = await resolvePublicTarget(currentUrl);
+    const transport = url.protocol === 'https:' ? https : http;
+    const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      const request = transport.request(url, {
+        method,
+        signal,
+        agent: false,
+        family: net.isIP(address),
+        lookup: (_hostname, _options, callback) => callback(null, address, net.isIP(address)),
+        headers: {
+          'User-Agent': 'CartPress-ImageOptimizer/1.0',
+          Accept: options.accept ?? '*/*',
+          'Accept-Encoding': 'identity',
+        },
+      }, resolve);
+      request.once('error', reject);
+      request.end();
     });
-
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      if (!location) {
-        throw new Error(`Redirect response (${response.status}) missing Location header`);
-      }
-      currentUrl = new URL(location, validated).toString();
+    const status = response.statusCode ?? 0;
+    const { location } = response.headers;
+    if ([301, 302, 303, 307, 308].includes(status) && location) {
+      response.destroy();
+      currentUrl = new URL(location, url).toString();
       continue;
     }
-
-    if (!response.ok) {
-      throw new Error(`Upstream returned HTTP ${response.status}`);
+    if (status < 200 || status >= 300) {
+      response.destroy();
+      throw new Error(`Upstream returned HTTP ${status}`);
     }
 
-    const contentLengthHeader = response.headers.get('content-length');
-    if (contentLengthHeader) {
-      const declared = Number(contentLengthHeader);
-      if (!Number.isNaN(declared) && declared > maxBytes) {
-        throw new Error(`Remote payload exceeds maximum size (${Math.round(maxBytes / (1024 * 1024))} MB)`);
-      }
+    const declared = Number(response.headers['content-length']);
+    const contentLength = Number.isFinite(declared) && declared >= 0 ? declared : undefined;
+    const contentType = response.headers['content-type'] ?? '';
+    const metadata = { contentLength, contentType, finalUrl: url.toString(), status };
+    if (method === 'HEAD') {
+      response.destroy();
+      return { ...metadata, buffer: Buffer.alloc(0) };
+    }
+    if (contentLength !== undefined && contentLength > maxBytes) {
+      response.destroy();
+      throw new Error('Remote payload exceeds maximum size');
     }
 
-    const reader = response.body?.getReader();
-    if (!reader) {
-      const arr = await response.arrayBuffer();
-      if (arr.byteLength > maxBytes) {
-        throw new Error(`Remote payload exceeds maximum size`);
-      }
-      return {
-        buffer: Buffer.from(arr),
-        contentType: response.headers.get('content-type') || '',
-        finalUrl: validated.toString(),
-        status: response.status,
-      };
-    }
-
-    const chunks: Uint8Array[] = [];
+    const chunks: Buffer[] = [];
     let totalBytes = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel();
-          throw new Error(`Remote payload exceeded ${Math.round(maxBytes / (1024 * 1024))} MB limit`);
-        }
-        chunks.push(value);
-      }
+    for await (const chunk of response) {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) throw new Error('Remote payload exceeds maximum size');
+      chunks.push(chunk);
     }
-
-    return {
-      buffer: Buffer.concat(chunks),
-      contentType: response.headers.get('content-type') || '',
-      finalUrl: validated.toString(),
-      status: response.status,
-    };
+    return { ...metadata, buffer: Buffer.concat(chunks, totalBytes) };
   }
 
   throw new Error('Too many redirects');
 }
 
-export async function safeHead(rawUrl: string, timeoutMs = 5000): Promise<{
-  contentLength?: number;
-  contentType: string;
-  finalUrl: string;
-  status: number;
-}> {
-  let currentUrl = rawUrl;
-
-  for (let hop = 0; hop <= 3; hop++) {
-    const validated = await validateSafePublicUrl(currentUrl);
-    const response = await fetch(validated.toString(), {
-      method: 'HEAD',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        'User-Agent': 'CartPress-ImageOptimizer/1.0 (+https://shopify.dev)',
-        Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
-      },
-    });
-
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      if (!location) {
-        throw new Error(`Redirect response (${response.status}) missing Location header`);
-      }
-      currentUrl = new URL(location, validated).toString();
-      continue;
-    }
-
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-
-    const lenHeader = response.headers.get('content-length');
-    const parsedLen = lenHeader ? Number(lenHeader) : NaN;
-
-    return {
-      contentLength: Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined,
-      contentType: response.headers.get('content-type') || '',
-      finalUrl: validated.toString(),
-      status: response.status,
-    };
-  }
-
-  throw new Error('Too many redirects');
+export async function safeFetch(rawUrl: string, options: SafeFetchOptions = {}) {
+  return requestPublicUrl(rawUrl, 'GET', options);
 }
 
+export async function safeHead(rawUrl: string, timeoutMs = 5000) {
+  const { contentLength, contentType, finalUrl, status } = await requestPublicUrl(rawUrl, 'HEAD', {
+    timeoutMs,
+    maxRedirects: 3,
+    accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
+  });
+  return { contentLength, contentType, finalUrl, status };
+}

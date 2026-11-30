@@ -57,18 +57,6 @@ export function normalizeMyshopifyDomain(input: string): string {
   return cleaned;
 }
 
-export function getEnvShopifyCredentials(): { shopDomain: string; accessToken: string } | null {
-  const rawShop = process.env.SHOPIFY_STORE_DOMAIN?.trim();
-  const accessToken = process.env.SHOPIFY_ADMIN_ACCESS_TOKEN?.trim();
-  if (!rawShop || !accessToken) return null;
-  try {
-    const shopDomain = normalizeMyshopifyDomain(rawShop);
-    return { shopDomain, accessToken };
-  } catch {
-    return null;
-  }
-}
-
 export function isShopifyOAuthConfigured(): boolean {
   return Boolean(process.env.SHOPIFY_CLIENT_ID?.trim() && process.env.SHOPIFY_CLIENT_SECRET?.trim());
 }
@@ -83,7 +71,7 @@ export function createShopifyOAuthUrl(shopInput: string): string {
   const clientSecret = process.env.SHOPIFY_CLIENT_SECRET?.trim();
   if (!clientId || !clientSecret) {
     throw new Error(
-      'Shopify OAuth is not configured. Set SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET in AI Studio Secrets, or configure SHOPIFY_STORE_DOMAIN and SHOPIFY_ADMIN_ACCESS_TOKEN.'
+      'Shopify OAuth is not configured. Set SHOPIFY_CLIENT_ID, SHOPIFY_CLIENT_SECRET and APP_URL.'
     );
   }
 
@@ -209,16 +197,6 @@ export function resolveAdminAuth(authHeader?: string): {
         scopes: session.scopes,
       };
     }
-  }
-
-  const envCreds = getEnvShopifyCredentials();
-  if (envCreds) {
-    return {
-      shopDomain: envCreds.shopDomain,
-      accessToken: envCreds.accessToken,
-      authMode: 'env',
-      scopes: SHOPIFY_SCOPES,
-    };
   }
 
   return null;
@@ -979,6 +957,7 @@ async function uploadToShopifyStagedTarget(
   formData.append('file', blob, filename);
 
   const uploadRes = await fetch(target.url, {
+    redirect: 'error',
     method: 'POST',
     signal: AbortSignal.timeout(30000),
     body: formData,

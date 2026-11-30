@@ -12,7 +12,10 @@ interface CachedImageEntry {
   extension: string;
   filename: string;
   responsiveBuffers?: Map<number, Buffer>;
-  createdAt: number;
+  width: number;
+  height: number;
+  psnrDb: number;
+  savingsPercent: number;
 }
 
 const MAX_CACHE_ENTRIES = 120;
@@ -64,7 +67,7 @@ async function encodeAtQuality(
     case 'avif':
       return instance
         .avif({
-          quality: Math.max(38, quality - 10),
+          quality,
           effort: 4,
           chromaSubsampling: quality >= 80 ? '4:4:4' : '4:2:0',
         })
@@ -97,8 +100,9 @@ async function computePsnrDb(
   height: number
 ): Promise<number> {
   // Compare downsampled/exact RGB buffers (capped at 640px for sub-10ms computation)
-  const sampleW = Math.min(width, 640);
-  const sampleH = Math.max(1, Math.round((height / width) * sampleW));
+  const scale = Math.min(1, 640 / Math.max(width, height));
+  const sampleW = Math.max(1, Math.round(width * scale));
+  const sampleH = Math.max(1, Math.round(height * scale));
 
   const [refRaw, cmpRaw] = await Promise.all([
     sharp(referenceBuffer)
@@ -176,142 +180,91 @@ export async function optimizeImageBuffer(
   const origFormat = (meta.format || 'unknown').toLowerCase();
   const hasAlpha = Boolean(meta.hasAlpha);
 
-  // Resolve target format safely
-  let targetFormat: Exclude<OutputFormat, 'auto'>;
-  if (policy.format === 'auto') {
-    targetFormat = 'webp';
-  } else if (policy.format === 'jpeg' && hasAlpha) {
-    // Preserve transparency safely by using WebP instead of flattening alpha to black/white
-    targetFormat = 'webp';
-  } else {
-    targetFormat = policy.format;
+  if ((meta.pages ?? 1) > 1) {
+    throw new Error('Animated and multi-page images are unsupported because optimization would discard frames.');
   }
 
-  const targetMinBytes = Math.max(10, policy.targetMinKB) * 1024;
-  const targetMaxBytes = Math.max(targetMinBytes + 5 * 1024, policy.targetMaxKB * 1024);
-  const qualityFloor = Math.max(45, Math.min(92, policy.minQuality));
-  const qualityCeiling = 90;
+  const formats: Exclude<OutputFormat, 'auto'>[] =
+    policy.format === 'auto' ? ['webp', 'avif'] :
+    policy.format === 'jpeg' && hasAlpha ? ['webp'] : [policy.format];
+  const targetMinBytes = policy.targetMinKB * 1024;
+  const targetMaxBytes = policy.targetMaxKB * 1024;
+  const qualityFloor = policy.minQuality;
+  const qualityCeiling = 94;
+  const originalMax = Math.max(origWidth, origHeight);
+  const initialMax = policy.maxDimension > 0 ? Math.min(originalMax, policy.maxDimension) : originalMax;
+  const dimensions = [initialMax, ...[1600, 1400, 1200, 960].filter((size) => size < initialMax)];
 
-  // Candidate max dimensions: start at policy.maxDimension (or original max), then step down only if
-  // even qualityFloor cannot satisfy targetMaxBytes without introducing artifacts.
-  const origMaxDim = Math.max(origWidth, origHeight);
-  const initialMaxDim = policy.maxDimension > 0 ? Math.min(origMaxDim, policy.maxDimension) : origMaxDim;
-  const dimCandidates = [initialMaxDim];
-  for (const fallbackDim of [1600, 1400, 1200, 960]) {
-    if (fallbackDim < initialMaxDim) {
-      dimCandidates.push(fallbackDim);
-    }
-  }
+  async function findCandidate(pipeline: Sharp, format: Exclude<OutputFormat, 'auto'>) {
+    const encode = (quality: number) => encodeAtQuality(pipeline, format, quality, policy.stripMetadata);
+    const high = await encode(qualityCeiling);
+    if (high.length <= targetMaxBytes) return { buffer: high, quality: qualityCeiling, format };
 
-  let bestBuffer: Buffer = originalBuffer;
-  let bestQuality = qualityCeiling;
-  let bestWidth = origWidth;
-  let bestHeight = origHeight;
-  let referenceResizedBuffer: Buffer = originalBuffer;
-  let budgetOutcome: OptimizedResult['budgetOutcome'] = 'in-target';
-
-  for (let dIdx = 0; dIdx < dimCandidates.length; dIdx++) {
-    const maxDim = dimCandidates[dIdx];
-    const resizedPipeline = sharp(originalBuffer)
-      .rotate()
-      .toColourspace('srgb')
-      .resize({
-        width: maxDim,
-        height: maxDim,
-        fit: 'inside',
-        withoutEnlargement: true,
-        kernel: sharp.kernel.lanczos3,
-      });
-
-    const resizedInfo = await resizedPipeline.clone().png({ compressionLevel: 1 }).toBuffer({ resolveWithObject: true });
-    const curWidth = resizedInfo.info.width;
-    const curHeight = resizedInfo.info.height;
-    referenceResizedBuffer = resizedInfo.data;
-
-    // Step 1: Test high-quality ceiling (Q=88) first
-    const highBuf = await encodeAtQuality(resizedPipeline, targetFormat, 88, policy.stripMetadata);
-    if (highBuf.byteLength <= targetMaxBytes) {
-      if (policy.neverBloat || highBuf.byteLength >= targetMinBytes) {
-        bestBuffer = highBuf;
-        bestQuality = 88;
-        bestWidth = curWidth;
-        bestHeight = curHeight;
-        budgetOutcome = highBuf.byteLength < targetMinBytes ? 'under-budget-optimal' : 'in-target';
-        break;
-      }
-      // If user explicitly wants higher byte utilization inside [min, max], test Q=94
-      const ultraBuf = await encodeAtQuality(resizedPipeline, targetFormat, 94, policy.stripMetadata);
-      bestBuffer = ultraBuf.byteLength <= targetMaxBytes ? ultraBuf : highBuf;
-      bestQuality = ultraBuf.byteLength <= targetMaxBytes ? 94 : 88;
-      bestWidth = curWidth;
-      bestHeight = curHeight;
-      budgetOutcome = bestBuffer.byteLength < targetMinBytes ? 'under-budget-optimal' : 'in-target';
-      break;
-    }
-
-    // Step 2: Test quality floor; if still over targetMaxBytes and we have smaller dimension steps, step down dimensions
-    const floorBuf = await encodeAtQuality(resizedPipeline, targetFormat, qualityFloor, policy.stripMetadata);
-    if (floorBuf.byteLength > targetMaxBytes) {
-      if (dIdx < dimCandidates.length - 1) {
-        continue; // Step down dimension instead of crushing visual quality below floor
-      }
-      bestBuffer = floorBuf;
-      bestQuality = qualityFloor;
-      bestWidth = curWidth;
-      bestHeight = curHeight;
-      budgetOutcome = 'best-effort-floor';
-      break;
-    }
-
-    // Step 3: Binary search between qualityFloor and 88 to hit target midpoint (~175 KB)
-    const targetIdealBytes = (targetMinBytes + targetMaxBytes) / 2;
-    let low = qualityFloor;
-    let high = 88;
-    bestBuffer = floorBuf;
-    bestQuality = qualityFloor;
-    bestWidth = curWidth;
-    bestHeight = curHeight;
-
-    for (let iter = 0; iter < 6 && low <= high; iter++) {
-      const mid = Math.round((low + high) / 2);
-      const candidateBuf = await encodeAtQuality(resizedPipeline, targetFormat, mid, policy.stripMetadata);
-
-      if (candidateBuf.byteLength <= targetMaxBytes) {
-        // Prefer the highest quality that stays <= targetMaxBytes
-        if (candidateBuf.byteLength >= targetMinBytes) {
-          bestBuffer = candidateBuf;
-          bestQuality = mid;
+    let quality = qualityFloor;
+    let buffer = await encode(quality);
+    if (buffer.length <= targetMaxBytes) {
+      let low = quality + 1;
+      let high = qualityCeiling - 1;
+      while (low <= high) {
+        const mid = Math.floor((low + high) / 2);
+        const candidate = await encode(mid);
+        if (candidate.length <= targetMaxBytes) {
+          buffer = candidate;
+          quality = mid;
           low = mid + 1;
         } else {
-          bestBuffer = candidateBuf;
-          bestQuality = mid;
-          low = mid + 1;
+          high = mid - 1;
         }
-      } else {
-        high = mid - 1;
-      }
-
-      if (
-        bestBuffer.byteLength >= targetMinBytes &&
-        bestBuffer.byteLength <= targetMaxBytes &&
-        Math.abs(bestBuffer.byteLength - targetIdealBytes) < 8 * 1024
-      ) {
-        // Close enough to target sweet spot; try nudging higher only if low <= high
       }
     }
-    budgetOutcome = bestBuffer.byteLength <= targetMaxBytes ? 'in-target' : 'best-effort-floor';
-    break;
+    return { buffer, quality, format };
   }
 
-  // Never output a file larger than the original if original was already smaller and format matches
-  if (bestBuffer.byteLength >= originalBuffer.byteLength && origFormat === targetFormat && !policy.stripMetadata) {
-    bestBuffer = originalBuffer;
-    bestWidth = origWidth;
-    bestHeight = origHeight;
-    budgetOutcome = 'under-budget-optimal';
+  async function chooseOutput() {
+    for (const maxDimension of dimensions) {
+      const pipeline = sharp(originalBuffer, { limitInputPixels: 100_000_000 })
+        .autoOrient()
+        .toColourspace('srgb')
+        .resize({ width: maxDimension, height: maxDimension, fit: 'inside', withoutEnlargement: true });
+      const candidates = [];
+      for (const format of formats) candidates.push(await findCandidate(pipeline, format));
+      const fits = candidates.filter(({ buffer }) => buffer.length <= targetMaxBytes);
+      if (!fits.length && maxDimension !== dimensions.at(-1)) continue;
+
+      const reference = await pipeline.clone().png({ compressionLevel: 1 }).toBuffer({ resolveWithObject: true });
+      const { width, height } = reference.info;
+      const scored = await Promise.all((fits.length ? fits : candidates).map(async (candidate) => ({
+        ...candidate,
+        width,
+        height,
+        psnrDb: await computePsnrDb(reference.data, candidate.buffer, width, height),
+      })));
+      scored.sort((a, b) => {
+        const sizeDifference = a.buffer.length - b.buffer.length;
+        if (!fits.length || (policy.neverBloat && Math.abs(a.psnrDb - b.psnrDb) < 0.5)) return sizeDifference;
+        return b.psnrDb - a.psnrDb || sizeDifference;
+      });
+      return scored[0];
+    }
+    throw new Error('Could not encode image');
   }
 
-  const psnrDb = await computePsnrDb(referenceResizedBuffer, bestBuffer, bestWidth, bestHeight);
+  const output = await chooseOutput();
+  const sourceFormat = origFormat === 'heif' && meta.compression === 'av1' ? 'avif' : origFormat;
+  const canKeepSource = formats.some((format) => format === sourceFormat) &&
+    !policy.stripMetadata && (meta.orientation ?? 1) === 1 && originalMax <= initialMax;
+  if (policy.neverBloat && output.buffer.length > originalBuffer.length && canKeepSource) {
+    output.buffer = originalBuffer;
+    output.format = sourceFormat as Exclude<OutputFormat, 'auto'>;
+    output.width = origWidth;
+    output.height = origHeight;
+    output.psnrDb = 52;
+  }
+
+  const { buffer: bestBuffer, quality: bestQuality, width: bestWidth, height: bestHeight, psnrDb, format: targetFormat } = output;
+  const budgetOutcome: OptimizedResult['budgetOutcome'] = bestBuffer.length > targetMaxBytes
+    ? 'best-effort-floor'
+    : bestBuffer.length < targetMinBytes ? 'under-budget-optimal' : 'in-target';
   const { mimeType, ext } = FORMAT_MIME[targetFormat];
   const baseName = filename.replace(/\.[^.]+$/, '');
   const outFilename = `${baseName}.${ext}`;
@@ -328,7 +281,7 @@ export async function optimizeImageBuffer(
         .toColourspace('srgb')
         .resize({ width: w, fit: 'inside', withoutEnlargement: true, kernel: sharp.kernel.lanczos3 });
       const varMeta = await varPipe.clone().png({ compressionLevel: 1 }).toBuffer({ resolveWithObject: true });
-      const varQuality = Math.min(86, Math.max(qualityFloor, bestQuality));
+      const varQuality = Math.max(qualityFloor, Math.min(86, bestQuality));
       const varBuf = await encodeAtQuality(varPipe, targetFormat, varQuality, policy.stripMetadata);
       responsiveVariants.push({
         width: varMeta.info.width,
@@ -349,7 +302,12 @@ export async function optimizeImageBuffer(
     gif: 'image/gif',
     tiff: 'image/tiff',
   };
-  const originalMimeType = origMimeMap[origFormat] || 'image/jpeg';
+  const originalMimeType = origMimeMap[sourceFormat] || 'image/jpeg';
+
+  const savingsPercent =
+    originalBuffer.byteLength > 0
+      ? Math.round(((originalBuffer.byteLength - bestBuffer.byteLength) / originalBuffer.byteLength) * 1000) / 10
+      : 0;
 
   const cacheId = crypto.randomBytes(10).toString('hex');
   setCacheEntry({
@@ -361,13 +319,11 @@ export async function optimizeImageBuffer(
     extension: ext,
     filename: outFilename,
     responsiveBuffers: responsiveBuffers.size > 0 ? responsiveBuffers : undefined,
-    createdAt: Date.now(),
+    width: bestWidth,
+    height: bestHeight,
+    psnrDb,
+    savingsPercent,
   });
-
-  const savingsPercent =
-    originalBuffer.byteLength > 0
-      ? Math.round(((originalBuffer.byteLength - bestBuffer.byteLength) / originalBuffer.byteLength) * 1000) / 10
-      : 0;
 
   return {
     cacheId,
@@ -377,7 +333,7 @@ export async function optimizeImageBuffer(
     originalBytes: originalBuffer.byteLength,
     originalWidth: origWidth,
     originalHeight: origHeight,
-    originalFormat: origFormat,
+    originalFormat: sourceFormat,
     optimizedBytes: bestBuffer.byteLength,
     optimizedWidth: bestWidth,
     optimizedHeight: bestHeight,

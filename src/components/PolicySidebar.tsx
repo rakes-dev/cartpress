@@ -24,7 +24,7 @@ const FORMAT_OPTIONS: Array<{ label: string; value: OutputFormat }> = [
   { label: 'WebP', value: 'webp' },
   { label: 'AVIF', value: 'avif' },
   { label: 'MozJPEG', value: 'jpeg' },
-  { label: 'Auto', value: 'auto' },
+  { label: 'Auto (WebP / AVIF)', value: 'auto' },
 ];
 
 export const PolicySidebar: React.FC<PolicySidebarProps> = ({ policy, onChange, disabled }) => {
@@ -194,7 +194,7 @@ export const PolicySidebar: React.FC<PolicySidebarProps> = ({ policy, onChange, 
               className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
             />
             <span className="text-xs text-slate-700 leading-snug">
-              Keep compact files under budget without padding
+              Prefer smaller files at similar fidelity
             </span>
           </label>
 

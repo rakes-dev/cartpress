@@ -75,6 +75,8 @@ export default function App() {
   const [isPushingBatch, setIsPushingBatch] = useState(false);
   const [pushProgress, setPushProgress] = useState({ done: 0, total: 0 });
 
+  const oauthPopupRef = useRef<Window | null>(null);
+  const activeOptimizations = useRef(new Set<string>());
   const uploadedPayloadsRef = useRef<Map<string, string>>(new Map());
   const syncedUrlsRef = useRef<Set<string>>(new Set());
 
@@ -98,14 +100,7 @@ export default function App() {
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      const origin = event.origin;
-      if (
-        origin !== window.location.origin &&
-        !origin.endsWith('.run.app') &&
-        !origin.includes('localhost')
-      ) {
-        return;
-      }
+      if (event.origin !== window.location.origin || !oauthPopupRef.current || event.source !== oauthPopupRef.current) return;
 
       if (event.data?.type === 'SHOPIFY_OAUTH_SUCCESS' && typeof event.data.bearerToken === 'string') {
         setOauthError(null);
@@ -123,6 +118,9 @@ export default function App() {
     () => assets.filter((a) => a.status === 'optimized' && a.result),
     [assets]
   );
+  const exportableAssets = selectedIds.size
+    ? optimizedAssets.filter((asset) => selectedIds.has(asset.id))
+    : optimizedAssets;
   const pendingAssets = useMemo(
     () => assets.filter((a) => !a.alreadyOptimal && (a.status === 'pending' || a.status === 'error')),
     [assets]
@@ -237,15 +235,22 @@ export default function App() {
     setErrorMessage(null);
     setWarnings([]);
     const nextAssets: DiscoveredAsset[] = [];
+    const skipped: string[] = [];
 
     for (const file of Array.from(files).slice(0, 50)) {
-      if (!file.type.startsWith('image/')) continue;
-      const dataUrl = await readFileAsDataUrl(file);
+      if (!file.type.startsWith('image/') || file.size === 0 || file.size > 25 * 1024 * 1024) {
+        skipped.push(file.name);
+        continue;
+      }
+      let dataUrl: string;
+      try {
+        dataUrl = await readFileAsDataUrl(file);
+      } catch {
+        skipped.push(file.name);
+        continue;
+      }
       const id = `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       uploadedPayloadsRef.current.set(id, dataUrl);
-
-      const maxBytes = policy.targetMaxKB * 1024;
-      const isOptimal = file.size <= maxBytes && !file.type.includes('png');
 
       nextAssets.push({
         id,
@@ -259,12 +264,16 @@ export default function App() {
         groupTitle: 'Local Uploads',
         originalBytes: file.size,
         originalFormat: file.type.replace('image/', ''),
-        alreadyOptimal: isOptimal,
-        optimalReason: isOptimal ? `Already ${(file.size / 1024).toFixed(0)} KB (≤ ${policy.targetMaxKB} KB)` : undefined,
+        alreadyOptimal: false,
         status: 'pending',
       });
     }
 
+    const extra = Math.max(0, files.length - 50);
+    setWarnings([
+      ...skipped.map((name) => `Skipped ${name}. Choose a readable image up to 25 MiB.`),
+      ...(extra ? [`Skipped ${extra} additional files. Add up to 50 images at a time.`] : []),
+    ]);
     if (nextAssets.length > 0) {
       setStoreDomain((prev) => prev || 'Local Uploads');
       setDetectedLabel((prev) => prev || 'Local Uploads');
@@ -273,6 +282,8 @@ export default function App() {
   };
 
   const optimizeOneAsset = async (asset: DiscoveredAsset): Promise<void> => {
+    if (activeOptimizations.current.has(asset.id)) return;
+    activeOptimizations.current.add(asset.id);
     setAssets((prev) =>
       prev.map((a) => (a.id === asset.id ? { ...a, status: 'processing', error: undefined } : a))
     );
@@ -295,9 +306,9 @@ export default function App() {
         body: JSON.stringify(payload),
       });
 
-      const data = (await res.json()) as OptimizedResult & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Optimization failed');
+      const data = (await res.json().catch(() => null)) as (OptimizedResult & { error?: string }) | null;
+      if (!res.ok || !data) {
+        throw new Error(data?.error || `Optimization failed (HTTP ${res.status})`);
       }
 
       setAssets((prev) =>
@@ -320,6 +331,8 @@ export default function App() {
       setAssets((prev) =>
         prev.map((a) => (a.id === asset.id ? { ...a, status: 'error', error: msg } : a))
       );
+    } finally {
+      activeOptimizations.current.delete(asset.id);
     }
   };
 
@@ -351,12 +364,7 @@ export default function App() {
   };
 
   const handleExportZip = async () => {
-    const targetAssets =
-      selectedIds.size > 0
-        ? optimizedAssets.filter((a) => selectedIds.has(a.id))
-        : optimizedAssets;
-
-    if (targetAssets.length === 0 || isExporting) return;
+    if (exportableAssets.length === 0 || isExporting) return;
 
     setIsExporting(true);
     setErrorMessage(null);
@@ -365,11 +373,10 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          items: targetAssets.map((a) => ({
+          items: exportableAssets.map((a) => ({
             cacheId: a.result!.cacheId,
             title: a.title,
             sourceUrl: a.canonicalUrl.startsWith('http') ? a.canonicalUrl : a.filename,
-            result: a.result,
           })),
         }),
       });
@@ -396,7 +403,7 @@ export default function App() {
   };
 
   const handlePrimaryHeaderAction = () => {
-    if (optimizedAssets.length > 0) {
+    if (exportableAssets.length > 0) {
       void handleExportZip();
     } else if (pendingAssets.length > 0) {
       void handleBatchOptimize(pendingAssets.map((a) => a.id));
@@ -407,18 +414,26 @@ export default function App() {
 
   const handleConnectOAuth = async (shopDomain: string) => {
     setOauthError(null);
+    oauthPopupRef.current?.close();
+    const popup = window.open('about:blank', 'shopify_oauth', 'width=620,height=720');
+    if (!popup) {
+      setOauthError('Allow popups for CartPress and try again.');
+      return;
+    }
+    oauthPopupRef.current = popup;
     try {
       const res = await fetch(`/api/shopify/oauth/url?shop=${encodeURIComponent(shopDomain)}`);
       const data = (await res.json()) as { url?: string; error?: string };
       if (!res.ok || !data.url) {
         throw new Error(data.error || 'Could not initialize Shopify OAuth');
       }
-      const popup = window.open(data.url, 'shopify_oauth', 'width=620,height=720');
-      if (!popup) {
-        setOauthError('Popup was blocked by your browser. Allow popups for this site and try again.');
-      }
+      if (oauthPopupRef.current === popup && !popup.closed) popup.location.href = data.url;
     } catch (err) {
-      setOauthError(err instanceof Error ? err.message : 'OAuth error');
+      if (oauthPopupRef.current === popup) {
+        popup.close();
+        oauthPopupRef.current = null;
+        setOauthError(err instanceof Error ? err.message : 'OAuth error');
+      }
     }
   };
 
@@ -518,7 +533,7 @@ export default function App() {
       <Header
         activeSection={activeSection}
         onNavigate={handleNavigate}
-        optimizedCount={optimizedAssets.length}
+        optimizedCount={exportableAssets.length}
         pendingCount={pendingAssets.length}
         isExporting={isExporting}
         isBatchRunning={isBatchRunning}
